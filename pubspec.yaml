@@ -33,15 +33,19 @@ dependencies:
 
   http: ^1.2.2
   unified_map_view:
-    path: /Users/macmini/StudioProjects/unified_map_view
+    path: ../unified_map_view
   localization_engine:
-    path: /Users/macmini/StudioProjects/localization_engine
+    path: ../localization_engine
   # unified_map_view exposes its MapLibre provider through this SDK.
   maplibre_gl: ^0.26.1
 
   # The following adds the Cupertino Icons font to your application.
+
   # Use with the CupertinoIcons class for iOS style icons.
   cupertino_icons: ^1.0.8
+
+dependency_overrides:
+  permission_handler: 12.0.3
 
 dev_dependencies:
   flutter_test:

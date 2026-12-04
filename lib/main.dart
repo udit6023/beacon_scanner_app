@@ -69,6 +69,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
   StreamSubscription<Map<String, dynamic>?>? _scanSubscription;
   bool _loading = true;
   bool _mapStyleReady = false;
+  bool _cameraCentered = false;
   bool _rendering = false;
   bool _scanning = false;
   String? _error;
@@ -82,7 +83,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
       providers: {MapProvider.mapLibre: MaplibreMapProvider()},
       venueName: '',
       initialLocation: const UnifiedCameraPosition(
-        mapLocation: MapLocation(latitude: 32.616, longitude: 74.898),
+        mapLocation: MapLocation(latitude: 32.56361449037205, longitude: 75.03635674681276),
         zoom: 17,
         bearing: 0,
       ),
@@ -104,6 +105,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
 
   Future<void> _loadVenue() async {
     try {
+      final beaconNamesFuture = _loadBeaconNames();
       final response = await http
           .get(Uri.parse(_geoJsonUrl))
           .timeout(const Duration(seconds: 45));
@@ -112,6 +114,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
       }
 
       final decoded = jsonDecode(response.body);
+      final beaconNames = await beaconNamesFuture;
       final featureMaps = _collectFeatureMaps(decoded);
       if (featureMaps.isEmpty) {
         throw const FormatException('The API response contained no GeoJSON features.');
@@ -125,10 +128,18 @@ class _ScannerScreenState extends State<ScannerScreen> {
           final floor = _featureFloor(map);
           if (floor != null) floorSet.add(floor);
           final parsed = GeoJsonFeature.fromJson(map);
+          final point = parsed.geometry.type == GeoJsonGeometryType.point
+              ? _pointCoordinates(parsed.geometry.coordinates)
+              : null;
+          if (parsed.geometry.type == GeoJsonGeometryType.point && point == null) continue;
           final feature = GeoJsonFeature(
             buildingId: parsed.buildingId,
             id: parsed.id,
-            geometry: parsed.geometry,
+            // This map package expects Point coordinates nested one level deeper
+            // than standard GeoJSON.
+            geometry: point == null
+                ? parsed.geometry
+                : GeoJsonGeometry(type: GeoJsonGeometryType.point, coordinates: [point]),
             properties: {
               ...?parsed.properties,
               '_scannerFloor': floor,
@@ -137,10 +148,9 @@ class _ScannerScreenState extends State<ScannerScreen> {
           );
           features.add(feature);
           if (_isBeacon(map) && feature.geometry.type == GeoJsonGeometryType.point) {
-            final coordinates = feature.geometry.coordinates;
-            if (coordinates is! List || coordinates.length < 2) continue;
+            final coordinates = point!;
             final properties = feature.properties ?? const <String, dynamic>{};
-            final name = _beaconName(map, properties);
+            final name = _beaconName(map, properties, beaconNames);
             if (name.isEmpty) continue;
             final id = '${feature.buildingId ?? ''}:${feature.id ?? name}:'
                 '${floor ?? ''}:${coordinates[0]}:${coordinates[1]}';
@@ -149,8 +159,8 @@ class _ScannerScreenState extends State<ScannerScreen> {
               name: name,
               floor: floor,
               position: MapLocation(
-                longitude: (coordinates[0] as num).toDouble(),
-                latitude: (coordinates[1] as num).toDouble(),
+                longitude: coordinates[0].toDouble(),
+                latitude: coordinates[1].toDouble(),
               ),
               feature: feature,
             ));
@@ -166,7 +176,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
         _venue = GeoJsonFeatureCollection(features: features);
         _beacons = beacons;
         _floors = floorSet.toList()..sort();
-        _selectedFloor = _floors.isEmpty ? null : _floors.first;
+        _selectedFloor = _floors.isEmpty ? null : (_floors.contains(0) ? 0 : _floors.first);
         _loading = false;
       });
       await _renderSelectedFloor();
@@ -177,6 +187,43 @@ class _ScannerScreenState extends State<ScannerScreen> {
         _error = error.toString();
       });
     }
+  }
+
+  Future<Map<String, String>> _loadBeaconNames() async {
+    try {
+      final venueUri = Uri.parse(_geoJsonUrl);
+      final uri = venueUri.replace(
+        path: '/secured/venue/beacons',
+        queryParameters: {'api_key': venueUri.queryParameters['api_key']!},
+      );
+      final response = await http.post(
+        uri,
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'venueName': _venueName}),
+      ).timeout(const Duration(seconds: 20));
+      if (response.statusCode != 200) return const {};
+      final records = jsonDecode(response.body);
+      if (records is! List) return const {};
+      final names = <String, String>{};
+      for (final record in records) {
+        if (record is! Map) continue;
+        final id = record['_id']?.toString();
+        final name = record['name']?.toString().trim();
+        if (id != null && name != null && name.isNotEmpty) names[id] = name;
+      }
+      return names;
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  List<num>? _pointCoordinates(dynamic coordinates) {
+    if (coordinates is! List || coordinates.isEmpty) return null;
+    final pair = coordinates.first is List ? coordinates.first : coordinates;
+    if (pair is! List || pair.length < 2 || pair[0] is! num || pair[1] is! num) {
+      return null;
+    }
+    return [pair[0] as num, pair[1] as num];
   }
 
   /// Finds GeoJSON features recursively, so API data nested by building,
@@ -215,10 +262,17 @@ class _ScannerScreenState extends State<ScannerScreen> {
       if (properties is Map) properties['type'],
       if (properties is Map) properties['feature_type'],
     ];
-    return types.any((type) => type?.toString().trim().toLowerCase() == 'beacons');
+    return types.any((type) {
+      final label = type?.toString().trim().toLowerCase();
+      return label == 'beacon' || label == 'beacons';
+    });
   }
 
-  String _beaconName(Map<String, dynamic> raw, Map<String, dynamic> properties) {
+  String _beaconName(Map<String, dynamic> raw, Map<String, dynamic> properties,
+      Map<String, String> beaconNames) {
+    final landmarkId = properties['landmarkId']?.toString() ?? raw['_id']?.toString();
+    final knownName = beaconNames[landmarkId];
+    if (knownName != null) return knownName;
     for (final value in [
       properties['name'],
       properties['beaconName'],
@@ -275,13 +329,20 @@ class _ScannerScreenState extends State<ScannerScreen> {
           title: beacon.name,
           snippet: beacon.floor == null ? 'Beacon' : 'Beacon · Floor ${beacon.floor}',
           imageBytes: await _iconFor(_seenBeaconIds.contains(beacon.id)),
-          imageSize: const Size(24, 24),
+          imageSize: const Size(30, 30),
           textVisibility: true,
-          customRendering: true,
+          customRendering: false,
           properties: {'type': 'beacons', 'name': beacon.name},
         ));
       }
       if (markers.isNotEmpty) await _mapController.addMarkers(markers);
+      if (!_cameraCentered) {
+        await _mapController.animateCamera(
+          const MapLocation(latitude: 32.5644, longitude: 75.0352),
+          zoom: 18,
+        );
+        _cameraCentered = true;
+      }
     } catch (error) {
       if (mounted) setState(() => _error = 'Map rendering failed: $error');
     } finally {
@@ -313,6 +374,17 @@ class _ScannerScreenState extends State<ScannerScreen> {
         ..style = PaintingStyle.stroke
         ..strokeWidth = 3,
     );
+    final signalPaint = Paint()
+      ..color = Colors.white
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.8
+      ..strokeCap = StrokeCap.round;
+    for (final radius in [8.0, 13.0]) {
+      final oval = Rect.fromCircle(center: center, radius: radius);
+      canvas.drawArc(oval, -0.8, 1.6, false, signalPaint);
+      canvas.drawArc(oval, 2.35, 1.6, false, signalPaint);
+    }
+    canvas.drawCircle(center, 2.5, Paint()..color = Colors.white);
     final image = await recorder.endRecording().toImage(48, 48);
     final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
     image.dispose();
@@ -327,10 +399,6 @@ class _ScannerScreenState extends State<ScannerScreen> {
     try {
       final engine = LocalizationEngine(
         _venueName,
-        // BLE collection only needs the raw scan stream. This avoids the
-        // engine making a second venue-beacon API request; the map's beacon
-        // records came from the GeoJSON request above.
-        beacons: const <Beacon>[],
         localizationMode: LocalizationMode.onlyBle,
       );
       _engine = engine;
@@ -378,9 +446,9 @@ class _ScannerScreenState extends State<ScannerScreen> {
         title: beacon.name,
         snippet: beacon.floor == null ? 'Beacon · detected' : 'Beacon · Floor ${beacon.floor}',
         imageBytes: await _iconFor(true),
-        imageSize: const Size(24, 24),
+        imageSize: const Size(30, 30),
         textVisibility: true,
-        customRendering: true,
+        customRendering: false,
         properties: {'type': 'beacons', 'name': beacon.name, 'detected': true},
       ));
     }
