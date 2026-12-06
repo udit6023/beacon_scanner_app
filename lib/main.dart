@@ -9,6 +9,8 @@ import 'package:localization_engine/localization_engine.dart';
 import 'package:unified_map_view/maplibre.dart';
 import 'package:unified_map_view/unified_map_view.dart';
 
+import 'beacon_battery.dart';
+
 const _venueName = 'AIIMSJAMMU';
 const _beaconLabelPriority = 10000;
 const _geoJsonUrl =
@@ -19,7 +21,9 @@ const _geoJsonUrl =
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Hive.initFlutter();
-  final scannedBeacons = await Hive.openBox<String>('scanned_beacons_aiims_jammu');
+  final scannedBeacons = await Hive.openBox<String>(
+    'scanned_beacons_aiims_jammu',
+  );
   runApp(BeaconScannerApp(scannedBeacons: scannedBeacons));
 }
 
@@ -30,23 +34,24 @@ class BeaconScannerApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => MaterialApp(
-        title: 'Indoor Beacon Scanner',
-        debugShowCheckedModeBanner: false,
-        theme: ThemeData(
-          colorScheme: ColorScheme.fromSeed(
-            seedColor: const Color(0xff175cd3),
-            brightness: Brightness.light,
-          ),
-          useMaterial3: true,
-        ),
-        home: ScannerScreen(scannedBeacons: scannedBeacons),
-      );
+    title: 'Indoor Beacon Scanner',
+    debugShowCheckedModeBanner: false,
+    theme: ThemeData(
+      colorScheme: ColorScheme.fromSeed(
+        seedColor: const Color(0xff175cd3),
+        brightness: Brightness.light,
+      ),
+      useMaterial3: true,
+    ),
+    home: ScannerScreen(scannedBeacons: scannedBeacons),
+  );
 }
 
 class _Beacon {
   const _Beacon({
     required this.id,
     required this.name,
+    required this.building,
     required this.floor,
     required this.position,
     required this.feature,
@@ -54,6 +59,7 @@ class _Beacon {
 
   final String id;
   final String name;
+  final String building;
   final int? floor;
   final MapLocation position;
   final GeoJsonFeature feature;
@@ -75,6 +81,9 @@ class _ScannerScreenState extends State<ScannerScreen> {
   List<int> _floors = const [];
   int? _selectedFloor;
   final Set<String> _seenBeaconIds = {};
+  final Map<String, int> _batteryByName = {};
+  final Map<String, String> _unmarkedIwNames = {};
+  final ValueNotifier<int> _statusRevision = ValueNotifier(0);
   final Map<String, Uint8List> _beaconIcons = {};
   LocalizationEngine? _engine;
   StreamSubscription<Map<String, dynamic>?>? _scanSubscription;
@@ -96,24 +105,29 @@ class _ScannerScreenState extends State<ScannerScreen> {
       providers: {MapProvider.mapLibre: MaplibreMapProvider()},
       venueName: '',
       initialLocation: const UnifiedCameraPosition(
-        mapLocation: MapLocation(latitude: 32.56361449037205, longitude: 75.03635674681276),
+        mapLocation: MapLocation(
+          latitude: 32.56361449037205,
+          longitude: 75.03635674681276,
+        ),
         zoom: 17,
         bearing: 0,
       ),
       showUserLocation: false,
-      styleConfig: MapStyleConfig(immersive: false,)
+      styleConfig: MapStyleConfig(immersive: false),
     );
     // UnifiedMapController exposes the style callback through MapConfig.
     // Defer one frame after the provider rebuilds its layers before pushing
     // this app's manually fetched GeoJSON into the map.
-    _mapController.updateConfig(_mapController.config.copyWith(
-      onStyleLoadedCallback: (_) async {
-        Future<void>.delayed(const Duration(milliseconds: 700), () {
-          _mapStyleReady = true;
-          unawaited(_renderSelectedFloor());
-        });
-      },
-    ));
+    _mapController.updateConfig(
+      _mapController.config.copyWith(
+        onStyleLoadedCallback: (_) async {
+          Future<void>.delayed(const Duration(milliseconds: 700), () {
+            _mapStyleReady = true;
+            unawaited(_renderSelectedFloor());
+          });
+        },
+      ),
+    );
     unawaited(_loadVenue());
   }
 
@@ -131,7 +145,9 @@ class _ScannerScreenState extends State<ScannerScreen> {
       final beaconNames = await beaconNamesFuture;
       final featureMaps = _collectFeatureMaps(decoded);
       if (featureMaps.isEmpty) {
-        throw const FormatException('The API response contained no GeoJSON features.');
+        throw const FormatException(
+          'The API response contained no GeoJSON features.',
+        );
       }
 
       final features = <GeoJsonFeature>[];
@@ -145,7 +161,10 @@ class _ScannerScreenState extends State<ScannerScreen> {
           final point = parsed.geometry.type == GeoJsonGeometryType.point
               ? _pointCoordinates(parsed.geometry.coordinates)
               : null;
-          if (parsed.geometry.type == GeoJsonGeometryType.point && point == null) continue;
+          if (parsed.geometry.type == GeoJsonGeometryType.point &&
+              point == null) {
+            continue;
+          }
           final feature = GeoJsonFeature(
             buildingId: parsed.buildingId,
             id: parsed.id,
@@ -153,31 +172,36 @@ class _ScannerScreenState extends State<ScannerScreen> {
             // than standard GeoJSON.
             geometry: point == null
                 ? parsed.geometry
-                : GeoJsonGeometry(type: GeoJsonGeometryType.point, coordinates: [point]),
-            properties: {
-              ...?parsed.properties,
-              '_scannerFloor': floor,
-            },
+                : GeoJsonGeometry(
+                    type: GeoJsonGeometryType.point,
+                    coordinates: [point],
+                  ),
+            properties: {...?parsed.properties, '_scannerFloor': floor},
             associatedPolygons: parsed.associatedPolygons,
           );
           features.add(feature);
-          if (_isBeacon(map) && feature.geometry.type == GeoJsonGeometryType.point) {
+          if (_isBeacon(map) &&
+              feature.geometry.type == GeoJsonGeometryType.point) {
             final coordinates = point!;
             final properties = feature.properties ?? const <String, dynamic>{};
             final name = _beaconName(map, properties, beaconNames);
             if (name.isEmpty) continue;
-            final id = '${feature.buildingId ?? ''}:${feature.id ?? name}:'
+            final id =
+                '${feature.buildingId ?? ''}:${feature.id ?? name}:'
                 '${floor ?? ''}:${coordinates[0]}:${coordinates[1]}';
-            beacons.add(_Beacon(
-              id: id,
-              name: name,
-              floor: floor,
-              position: MapLocation(
-                longitude: coordinates[0].toDouble(),
-                latitude: coordinates[1].toDouble(),
+            beacons.add(
+              _Beacon(
+                id: id,
+                name: name,
+                building: _buildingName(map, feature),
+                floor: floor,
+                position: MapLocation(
+                  longitude: coordinates[0].toDouble(),
+                  latitude: coordinates[1].toDouble(),
+                ),
+                feature: feature,
               ),
-              feature: feature,
-            ));
+            );
           }
         } catch (_) {
           // Ignore non-GeoJSON metadata nodes; nested valid features are
@@ -185,18 +209,45 @@ class _ScannerScreenState extends State<ScannerScreen> {
         }
       }
 
-      if (features.isEmpty) throw const FormatException('No usable GeoJSON features found.');
+      if (features.isEmpty) {
+        throw const FormatException('No usable GeoJSON features found.');
+      }
       _seenBeaconIds.addAll(
-        beacons.where((beacon) => widget.scannedBeacons.containsKey(beacon.id))
+        beacons
+            .where((beacon) => widget.scannedBeacons.containsKey(beacon.id))
             .map((beacon) => beacon.id),
       );
+      for (final beacon in beacons) {
+        final saved = widget.scannedBeacons.get(beacon.id);
+        if (saved == null) continue;
+        try {
+          final battery = (jsonDecode(saved) as Map)['batteryPercent'];
+          if (battery is int) {
+            _batteryByName[beacon.name.toLowerCase()] = battery;
+          }
+        } catch (_) {
+          /* Older saved records may have a different shape. */
+        }
+      }
+      final mappedNames = beacons.map((b) => b.name.toLowerCase()).toSet();
+      _unmarkedIwNames.clear();
+      for (final key in widget.scannedBeacons.keys) {
+        if (key is! String || !key.startsWith('unmarked:')) continue;
+        final name = key.substring('unmarked:'.length);
+        if (!mappedNames.contains(name)) {
+          _unmarkedIwNames[name] = widget.scannedBeacons.get(key) ?? name;
+        }
+      }
       setState(() {
         _venue = GeoJsonFeatureCollection(features: features);
         _beacons = beacons;
         _floors = floorSet.toList()..sort();
-        _selectedFloor = _floors.isEmpty ? null : (_floors.contains(0) ? 0 : _floors.first);
+        _selectedFloor = _floors.isEmpty
+            ? null
+            : (_floors.contains(0) ? 0 : _floors.first);
         _loading = false;
       });
+      _statusRevision.value++;
       await _renderSelectedFloor();
     } catch (error) {
       if (!mounted) return;
@@ -214,11 +265,13 @@ class _ScannerScreenState extends State<ScannerScreen> {
         path: '/secured/venue/beacons',
         queryParameters: {'api_key': venueUri.queryParameters['api_key']!},
       );
-      final response = await http.post(
-        uri,
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'venueName': _venueName}),
-      ).timeout(const Duration(seconds: 20));
+      final response = await http
+          .post(
+            uri,
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({'venueName': _venueName}),
+          )
+          .timeout(const Duration(seconds: 20));
       if (response.statusCode != 200) return const {};
       final records = jsonDecode(response.body);
       if (records is! List) return const {};
@@ -238,7 +291,10 @@ class _ScannerScreenState extends State<ScannerScreen> {
   List<num>? _pointCoordinates(dynamic coordinates) {
     if (coordinates is! List || coordinates.isEmpty) return null;
     final pair = coordinates.first is List ? coordinates.first : coordinates;
-    if (pair is! List || pair.length < 2 || pair[0] is! num || pair[1] is! num) {
+    if (pair is! List ||
+        pair.length < 2 ||
+        pair[0] is! num ||
+        pair[1] is! num) {
       return null;
     }
     return [pair[0] as num, pair[1] as num];
@@ -286,9 +342,13 @@ class _ScannerScreenState extends State<ScannerScreen> {
     });
   }
 
-  String _beaconName(Map<String, dynamic> raw, Map<String, dynamic> properties,
-      Map<String, String> beaconNames) {
-    final landmarkId = properties['landmarkId']?.toString() ?? raw['_id']?.toString();
+  String _beaconName(
+    Map<String, dynamic> raw,
+    Map<String, dynamic> properties,
+    Map<String, String> beaconNames,
+  ) {
+    final landmarkId =
+        properties['landmarkId']?.toString() ?? raw['_id']?.toString();
     final knownName = beaconNames[landmarkId];
     if (knownName != null) return knownName;
     for (final value in [
@@ -305,11 +365,32 @@ class _ScannerScreenState extends State<ScannerScreen> {
     return '';
   }
 
+  String _buildingName(Map<String, dynamic> raw, GeoJsonFeature feature) {
+    final properties = feature.properties ?? const <String, dynamic>{};
+    for (final value in [
+      properties['buildingName'],
+      raw['buildingName'],
+      properties['building_name'],
+      raw['building_name'],
+    ]) {
+      final name = value?.toString().trim() ?? '';
+      if (name.isNotEmpty) return name;
+    }
+    return feature.buildingId?.trim().isNotEmpty == true
+        ? feature.buildingId!
+        : 'Unknown building';
+  }
+
   int? _featureFloor(Map<String, dynamic> raw) {
     final properties = raw['properties'];
-    final value = raw['floor'] ?? raw['level'] ?? raw['floorNumber'] ??
+    final value =
+        raw['floor'] ??
+        raw['level'] ??
+        raw['floorNumber'] ??
         (properties is Map
-            ? properties['floor'] ?? properties['level'] ?? properties['floorNumber']
+            ? properties['floor'] ??
+                  properties['level'] ??
+                  properties['floorNumber']
             : null);
     if (value is num) return value.toInt();
     return int.tryParse(value?.toString() ?? '');
@@ -317,7 +398,10 @@ class _ScannerScreenState extends State<ScannerScreen> {
 
   Future<void> _renderSelectedFloor() async {
     final venue = _venue;
-    if (venue == null || !_mapController.controllerIsInitialized || !_mapStyleReady || _rendering) {
+    if (venue == null ||
+        !_mapController.controllerIsInitialized ||
+        !_mapStyleReady ||
+        _rendering) {
       return;
     }
     final renderFloor = _selectedFloor;
@@ -325,10 +409,14 @@ class _ScannerScreenState extends State<ScannerScreen> {
     try {
       final features = venue.features.where((feature) {
         final value = feature.properties?['_scannerFloor'];
-        final floor = value is num ? value.toInt() : int.tryParse(value?.toString() ?? '');
+        final floor = value is num
+            ? value.toInt()
+            : int.tryParse(value?.toString() ?? '');
         return floor == null || renderFloor == null || floor == renderFloor;
       }).toList();
-      final beaconFeatureKeys = _beacons.map((b) => _featureKey(b.feature)).toSet();
+      final beaconFeatureKeys = _beacons
+          .map((b) => _featureKey(b.feature))
+          .toSet();
       final mapFeatures = features
           .where((feature) => !beaconFeatureKeys.contains(_featureKey(feature)))
           .toList();
@@ -338,30 +426,36 @@ class _ScannerScreenState extends State<ScannerScreen> {
         GeoJsonFeatureCollection(features: mapFeatures),
         deferMarkers: true,
       );
-      final visibleBeacons = _beacons.where((b) =>
-          b.floor == null || renderFloor == null || b.floor == renderFloor);
+      final visibleBeacons = _beacons.where(
+        (b) => b.floor == null || renderFloor == null || b.floor == renderFloor,
+      );
       final markers = <GeoJsonMarker>[];
       for (final beacon in visibleBeacons) {
-        markers.add(GeoJsonMarker(
-          id: _markerId(beacon),
-          position: beacon.position,
-          title: beacon.name,
-          snippet: beacon.floor == null ? 'Beacon' : 'Beacon · Floor ${beacon.floor}',
-          imageBytes: await _iconFor(_seenBeaconIds.contains(beacon.id), beacon.name),
-          imageSize: const Size(150, 36),
-          textVisibility: false,
-          customRendering: false,
-          priority: true,
-          properties: {
-            'type': 'beacons',
-            'name': beacon.name,
-            'priority': _beaconLabelPriority,
-          },
-        ));
+        markers.add(
+          GeoJsonMarker(
+            id: _markerId(beacon),
+            position: beacon.position,
+            title: beacon.name,
+            snippet: beacon.floor == null
+                ? 'Beacon'
+                : 'Beacon · Floor ${beacon.floor}',
+            imageBytes: await _iconFor(beacon),
+            imageSize: const Size(150, 36),
+            textVisibility: false,
+            customRendering: false,
+            priority: true,
+            properties: {
+              'type': 'beacons',
+              'name': beacon.name,
+              'priority': _beaconLabelPriority,
+            },
+          ),
+        );
       }
       if (markers.isNotEmpty) await _mapController.addMarkers(markers);
       final focus = _pendingFocusBeacon;
-      if (focus != null && (focus.floor == null || focus.floor == renderFloor)) {
+      if (focus != null &&
+          (focus.floor == null || focus.floor == renderFloor)) {
         _pendingFocusBeacon = null;
         await _mapController.animateCamera(focus.position, zoom: 19);
         _cameraCentered = true;
@@ -376,7 +470,8 @@ class _ScannerScreenState extends State<ScannerScreen> {
       if (mounted) setState(() => _error = 'Map rendering failed: $error');
     } finally {
       _rendering = false;
-      if (mounted && _selectedFloor != renderFloor) {
+      if (mounted &&
+          (_selectedFloor != renderFloor || _pendingFocusBeacon != null)) {
         unawaited(_renderSelectedFloor());
       }
     }
@@ -388,20 +483,32 @@ class _ScannerScreenState extends State<ScannerScreen> {
   String _markerId(_Beacon beacon) =>
       'scan-beacon-${beacon.id.hashCode.toUnsigned(32)}';
 
-  Future<Uint8List> _iconFor(bool seen, String name) async {
-    final color = seen ? const Color(0xff16a34a) : const Color(0xffdc2626);
+  Future<Uint8List> _iconFor(_Beacon beacon) async {
+    final seen = _seenBeaconIds.contains(beacon.id);
+    final battery = _batteryByName[beacon.name.toLowerCase()];
+    final color = seen
+        ? (battery != null && battery < 30
+              ? const Color(0xffea580c)
+              : const Color(0xff16a34a))
+        : const Color(0xffdc2626);
+    final name = beacon.name;
     final key = '${color.toARGB32()}:$name';
     final cached = _beaconIcons[key];
     if (cached != null) return cached;
     final recorder = ui.PictureRecorder();
     final canvas = Canvas(recorder);
     final badge = RRect.fromRectAndRadius(
-      const Rect.fromLTWH(1, 1, 148, 34), const Radius.circular(17));
+      const Rect.fromLTWH(1, 1, 148, 34),
+      const Radius.circular(17),
+    );
     canvas.drawRRect(badge, Paint()..color = Colors.white);
-    canvas.drawRRect(badge, Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.5);
+    canvas.drawRRect(
+      badge,
+      Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 1.5,
+    );
     const center = Offset(18, 18);
     canvas.drawCircle(center, 13, Paint()..color = color);
     final signalPaint = Paint()
@@ -416,8 +523,14 @@ class _ScannerScreenState extends State<ScannerScreen> {
     }
     canvas.drawCircle(center, 1.8, Paint()..color = Colors.white);
     final label = TextPainter(
-      text: TextSpan(text: name, style: const TextStyle(
-        color: Color(0xff17202a), fontSize: 16, fontWeight: FontWeight.w700)),
+      text: TextSpan(
+        text: name,
+        style: const TextStyle(
+          color: Color(0xff17202a),
+          fontSize: 16,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
       maxLines: 1,
       ellipsis: '…',
       textDirection: TextDirection.ltr,
@@ -455,7 +568,9 @@ class _ScannerScreenState extends State<ScannerScreen> {
       }
     } catch (error) {
       await _stopScanning();
-      if (mounted) setState(() => _scanMessage = 'Could not start scanning: $error');
+      if (mounted) {
+        setState(() => _scanMessage = 'Could not start scanning: $error');
+      }
     }
   }
 
@@ -463,25 +578,53 @@ class _ScannerScreenState extends State<ScannerScreen> {
     final name = reading?['name']?.toString().trim();
     if (name == null || name.isEmpty || !mounted) return;
     final normalized = name.toLowerCase();
+    final battery = batteryPercentFromManufacturerHex(
+      reading?['manufacturerHex'],
+    );
     final matches = _beacons.where((beacon) {
       final candidate = beacon.name.toLowerCase();
-      return candidate == normalized ||
-          candidate.contains(normalized) || normalized.contains(candidate);
+      return candidate == normalized;
     }).toList();
-    if (matches.isEmpty) return;
+    if (matches.isEmpty) {
+      if (normalized.startsWith('iw') && _unmarkedIwNames[normalized] != name) {
+        setState(() => _unmarkedIwNames[normalized] = name);
+        _statusRevision.value++;
+        unawaited(_saveUnmarkedName(normalized, name));
+      }
+      return;
+    }
+
+    final batteryChanged =
+        battery != null && _batteryByName[normalized] != battery;
+    if (batteryChanged) _batteryByName[normalized] = battery;
 
     final firstInThisScan = !_focusedOnFirstScan;
     if (firstInThisScan) {
       _focusedOnFirstScan = true;
       _focusFirstDetectedBeacon(matches.first);
     }
-    final newlySeen = matches.where((beacon) => _seenBeaconIds.add(beacon.id)).toList();
-    if (firstInThisScan || newlySeen.isNotEmpty) {
+    final newlySeen = matches
+        .where((beacon) => _seenBeaconIds.add(beacon.id))
+        .toList();
+    if (firstInThisScan || newlySeen.isNotEmpty || batteryChanged) {
       setState(() => _scanMessage = 'Found ${matches.first.name}');
+      _statusRevision.value++;
     }
-    if (newlySeen.isNotEmpty) {
-      unawaited(_saveDetectedBeacons(newlySeen));
-      unawaited(_updateBeaconMarkers(newlySeen.map((beacon) => beacon.id).toList()));
+    if (newlySeen.isNotEmpty || batteryChanged) {
+      unawaited(_saveDetectedBeacons(matches));
+      unawaited(
+        _updateBeaconMarkers(matches.map((beacon) => beacon.id).toList()),
+      );
+    }
+  }
+
+  Future<void> _saveUnmarkedName(String normalized, String name) async {
+    try {
+      await widget.scannedBeacons.put('unmarked:$normalized', name);
+    } catch (error) {
+      if (mounted) {
+        setState(() => _scanMessage = 'Could not save suggestion: $error');
+      }
     }
   }
 
@@ -490,7 +633,9 @@ class _ScannerScreenState extends State<ScannerScreen> {
     if (beacon.floor != null && beacon.floor != _selectedFloor) {
       setState(() => _selectedFloor = beacon.floor);
       unawaited(_renderSelectedFloor());
-    } else if (!_rendering && _mapController.controllerIsInitialized && _mapStyleReady) {
+    } else if (!_rendering &&
+        _mapController.controllerIsInitialized &&
+        _mapStyleReady) {
       _pendingFocusBeacon = null;
       _cameraCentered = true;
       unawaited(_mapController.animateCamera(beacon.position, zoom: 19));
@@ -503,46 +648,59 @@ class _ScannerScreenState extends State<ScannerScreen> {
     try {
       final detectedAt = DateTime.now().toUtc().toIso8601String();
       for (final beacon in beacons) {
-        await widget.scannedBeacons.put(beacon.id, jsonEncode({
-          'venue': _venueName,
-          'id': beacon.id,
-          'name': beacon.name,
-          'floor': beacon.floor,
-          'latitude': beacon.position.latitude,
-          'longitude': beacon.position.longitude,
-          'detectedAt': detectedAt,
-        }));
+        await widget.scannedBeacons.put(
+          beacon.id,
+          jsonEncode({
+            'venue': _venueName,
+            'id': beacon.id,
+            'name': beacon.name,
+            'building': beacon.building,
+            'floor': beacon.floor,
+            'batteryPercent': _batteryByName[beacon.name.toLowerCase()],
+            'latitude': beacon.position.latitude,
+            'longitude': beacon.position.longitude,
+            'detectedAt': detectedAt,
+          }),
+        );
       }
     } catch (error) {
-      if (mounted) setState(() => _scanMessage = 'Could not save beacon: $error');
+      if (mounted) {
+        setState(() => _scanMessage = 'Could not save beacon: $error');
+      }
     }
   }
 
   Future<void> _updateBeaconMarkers(List<String> ids) async {
     for (final id in ids) {
       final beacon = _beacons.firstWhere((item) => item.id == id);
-      if (beacon.floor != null && _selectedFloor != null && beacon.floor != _selectedFloor) {
+      if (beacon.floor != null &&
+          _selectedFloor != null &&
+          beacon.floor != _selectedFloor) {
         continue;
       }
       final markerId = _markerId(beacon);
       await _mapController.removeMarker(markerId);
-      await _mapController.addMarker(GeoJsonMarker(
-        id: markerId,
-        position: beacon.position,
-        title: beacon.name,
-        snippet: beacon.floor == null ? 'Beacon · detected' : 'Beacon · Floor ${beacon.floor}',
-        imageBytes: await _iconFor(true, beacon.name),
-        imageSize: const Size(150, 36),
-        textVisibility: false,
-        customRendering: false,
-        priority: true,
-        properties: {
-          'type': 'beacons',
-          'name': beacon.name,
-          'detected': true,
-          'priority': _beaconLabelPriority,
-        },
-      ));
+      await _mapController.addMarker(
+        GeoJsonMarker(
+          id: markerId,
+          position: beacon.position,
+          title: beacon.name,
+          snippet: beacon.floor == null
+              ? 'Beacon · detected'
+              : 'Beacon · Floor ${beacon.floor}',
+          imageBytes: await _iconFor(beacon),
+          imageSize: const Size(150, 36),
+          textVisibility: false,
+          customRendering: false,
+          priority: true,
+          properties: {
+            'type': 'beacons',
+            'name': beacon.name,
+            'detected': true,
+            'priority': _beaconLabelPriority,
+          },
+        ),
+      );
     }
     if (mounted) setState(() {});
   }
@@ -567,13 +725,20 @@ class _ScannerScreenState extends State<ScannerScreen> {
     final engine = _engine;
     if (engine != null) unawaited(engine.dispose());
     _mapController.dispose();
+    _statusRevision.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    final visibleBeacons = _beacons.where((beacon) =>
-        beacon.floor == null || _selectedFloor == null || beacon.floor == _selectedFloor).length;
+    final visibleBeacons = _beacons
+        .where(
+          (beacon) =>
+              beacon.floor == null ||
+              _selectedFloor == null ||
+              beacon.floor == _selectedFloor,
+        )
+        .length;
     return Scaffold(
       body: Stack(
         children: [
@@ -595,129 +760,482 @@ class _ScannerScreenState extends State<ScannerScreen> {
   }
 
   Widget _header(int visibleBeacons) => Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-        child: Material(
-          elevation: 3,
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(20),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-            child: Row(
-              children: [
-                Container(
-                  width: 42,
-                  height: 42,
-                  decoration: BoxDecoration(
-                    color: const Color(0xffeaf1ff),
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  child: const Icon(Icons.radar, color: Color(0xff175cd3)),
-                ),
-                const SizedBox(width: 12),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text('Indoor Beacon Scanner',
-                          style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
-                      const SizedBox(height: 3),
-                      Text(_loading ? 'Loading AIIMS Jammu map…' : 'AIIMS Jammu · $visibleBeacons beacons',
-                          style: TextStyle(color: Colors.blueGrey.shade600, fontSize: 12)),
-                    ],
-                  ),
-                ),
-                if (_loading)
-                  const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
-                else
-                  Icon(Icons.location_on, color: Colors.blueGrey.shade400, size: 20),
-              ],
+    padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+    child: Material(
+      elevation: 3,
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(20),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        child: Row(
+          children: [
+            Container(
+              width: 42,
+              height: 42,
+              decoration: BoxDecoration(
+                color: const Color(0xffeaf1ff),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: const Icon(Icons.radar, color: Color(0xff175cd3)),
             ),
-          ),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Indoor Beacon Scanner',
+                    style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16),
+                  ),
+                  const SizedBox(height: 3),
+                  Text(
+                    _loading
+                        ? 'Loading AIIMS Jammu map…'
+                        : 'AIIMS Jammu · $visibleBeacons beacons',
+                    style: TextStyle(
+                      color: Colors.blueGrey.shade600,
+                      fontSize: 12,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: 'Beacon status',
+              onPressed: _loading ? null : _openStatus,
+              icon: const Icon(Icons.assessment_outlined),
+            ),
+            if (_loading)
+              const SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              )
+            else
+              Icon(
+                Icons.location_on,
+                color: Colors.blueGrey.shade400,
+                size: 20,
+              ),
+          ],
         ),
-      );
+      ),
+    ),
+  );
 
   Widget _floorPicker() => Container(
-        margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-        decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(18), boxShadow: const [
-          BoxShadow(color: Color(0x18000000), blurRadius: 12, offset: Offset(0, 4)),
-        ]),
-        child: SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          child: Row(
-            children: _floors.map((floor) => Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 3),
-              child: ChoiceChip(
-                label: Text(_floorLabel(floor)),
-                selected: floor == _selectedFloor,
-                onSelected: (_) {
-                  setState(() => _selectedFloor = floor);
-                  unawaited(_renderSelectedFloor());
-                },
-                visualDensity: VisualDensity.compact,
-              ),
-            )).toList(),
-          ),
+    margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+    decoration: BoxDecoration(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(18),
+      boxShadow: const [
+        BoxShadow(
+          color: Color(0x18000000),
+          blurRadius: 12,
+          offset: Offset(0, 4),
         ),
-      );
+      ],
+    ),
+    child: SingleChildScrollView(
+      scrollDirection: Axis.horizontal,
+      child: Row(
+        children: _floors
+            .map(
+              (floor) => Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 3),
+                child: ChoiceChip(
+                  label: Text(_floorLabel(floor)),
+                  selected: floor == _selectedFloor,
+                  onSelected: (_) {
+                    setState(() => _selectedFloor = floor);
+                    unawaited(_renderSelectedFloor());
+                  },
+                  visualDensity: VisualDensity.compact,
+                ),
+              ),
+            )
+            .toList(),
+      ),
+    ),
+  );
 
-  String _floorLabel(int floor) => floor == 0 ? 'Ground' : floor < 0 ? 'B${-floor}' : 'Floor $floor';
+  String _floorLabel(int floor) => floor == 0
+      ? 'Ground'
+      : floor < 0
+      ? 'B${-floor}'
+      : 'Floor $floor';
+
+  void _openStatus() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => _StatusPage(
+          beacons: _beacons,
+          seenIds: _seenBeaconIds,
+          batteries: _batteryByName,
+          unmarkedNames: _unmarkedIwNames,
+          revision: _statusRevision,
+          onShowMap: (beacon) {
+            Navigator.of(context).pop();
+            _focusFirstDetectedBeacon(beacon);
+          },
+        ),
+      ),
+    );
+  }
 
   Widget _errorCard() => Container(
-        margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(color: const Color(0xfffef3f2), borderRadius: BorderRadius.circular(14)),
-        child: Row(children: [
-          const Icon(Icons.error_outline, color: Color(0xffb42318)),
-          const SizedBox(width: 8),
-          Expanded(child: Text(_error!, style: const TextStyle(color: Color(0xffb42318), fontSize: 12))),
-          IconButton(onPressed: () { setState(() { _error = null; _loading = true; }); unawaited(_loadVenue()); }, icon: const Icon(Icons.refresh)),
-        ]),
-      );
+    margin: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+    padding: const EdgeInsets.all(12),
+    decoration: BoxDecoration(
+      color: const Color(0xfffef3f2),
+      borderRadius: BorderRadius.circular(14),
+    ),
+    child: Row(
+      children: [
+        const Icon(Icons.error_outline, color: Color(0xffb42318)),
+        const SizedBox(width: 8),
+        Expanded(
+          child: Text(
+            _error!,
+            style: const TextStyle(color: Color(0xffb42318), fontSize: 12),
+          ),
+        ),
+        IconButton(
+          onPressed: () {
+            setState(() {
+              _error = null;
+              _loading = true;
+            });
+            unawaited(_loadVenue());
+          },
+          icon: const Icon(Icons.refresh),
+        ),
+      ],
+    ),
+  );
 
   Widget _scanControls() => Container(
-        margin: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-        decoration: BoxDecoration(color: Colors.white, borderRadius: BorderRadius.circular(22), boxShadow: const [
-          BoxShadow(color: Color(0x25000000), blurRadius: 18, offset: Offset(0, 7)),
-        ]),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
+    margin: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+    padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+    decoration: BoxDecoration(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(22),
+      boxShadow: const [
+        BoxShadow(
+          color: Color(0x25000000),
+          blurRadius: 18,
+          offset: Offset(0, 7),
+        ),
+      ],
+    ),
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(
           children: [
-            Row(children: [
-              Container(
-                width: 9,
-                height: 9,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: _scanning ? const Color(0xff16a34a) : Colors.blueGrey.shade300,
+            Container(
+              width: 9,
+              height: 9,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: _scanning
+                    ? const Color(0xff16a34a)
+                    : Colors.blueGrey.shade300,
+              ),
+            ),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Text(
+                _scanMessage,
+                style: const TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
-              const SizedBox(width: 9),
-              Expanded(child: Text(_scanMessage, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600))),
-              Text('${_seenBeaconIds.length} found', style: TextStyle(color: Colors.blueGrey.shade600, fontSize: 12)),
-            ]),
-            const SizedBox(height: 12),
-            Row(children: [
-              Expanded(
-                child: FilledButton.icon(
-                  onPressed: _scanning || _loading ? null : _startScanning,
-                  icon: const Icon(Icons.radar),
-                  label: const Text('Start scanning'),
-                  style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+            ),
+            Text(
+              '${_seenBeaconIds.length} found',
+              style: TextStyle(color: Colors.blueGrey.shade600, fontSize: 12),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
+        Row(
+          children: [
+            Expanded(
+              child: FilledButton.icon(
+                onPressed: _scanning || _loading ? null : _startScanning,
+                icon: const Icon(Icons.radar),
+                label: const Text('Start scanning'),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size.fromHeight(48),
                 ),
               ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: OutlinedButton.icon(
-                  onPressed: _scanning ? _stopScanning : null,
-                  icon: const Icon(Icons.stop_circle_outlined),
-                  label: const Text('Stop'),
-                  style: OutlinedButton.styleFrom(minimumSize: const Size.fromHeight(48)),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: OutlinedButton.icon(
+                onPressed: _scanning ? _stopScanning : null,
+                icon: const Icon(Icons.stop_circle_outlined),
+                label: const Text('Stop'),
+                style: OutlinedButton.styleFrom(
+                  minimumSize: const Size.fromHeight(48),
                 ),
               ),
-            ]),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        SizedBox(
+          width: double.infinity,
+          child: OutlinedButton.icon(
+            onPressed: _loading ? null : _openStatus,
+            icon: const Icon(Icons.assessment_outlined),
+            label: const Text('View beacon status'),
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+class _StatusPage extends StatefulWidget {
+  const _StatusPage({
+    required this.beacons,
+    required this.seenIds,
+    required this.batteries,
+    required this.unmarkedNames,
+    required this.revision,
+    required this.onShowMap,
+  });
+
+  final List<_Beacon> beacons;
+  final Set<String> seenIds;
+  final Map<String, int> batteries;
+  final Map<String, String> unmarkedNames;
+  final ValueNotifier<int> revision;
+  final ValueChanged<_Beacon> onShowMap;
+
+  @override
+  State<_StatusPage> createState() => _StatusPageState();
+}
+
+class _StatusPageState extends State<_StatusPage> {
+  final TextEditingController _searchController = TextEditingController();
+  String _query = '';
+  String? _building;
+  int? _floor;
+  bool _showingFloor = false;
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  String _floorName(int? floor) => floor == null
+      ? 'Unknown floor'
+      : floor == 0
+      ? 'Ground floor'
+      : floor < 0
+      ? 'Basement ${-floor}'
+      : 'Floor $floor';
+
+  String _counts(Iterable<_Beacon> beacons) {
+    final list = beacons.toList();
+    final found = list.where((b) => widget.seenIds.contains(b.id)).length;
+    return '$found found / ${list.length} marked';
+  }
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<int>(
+    valueListenable: widget.revision,
+    builder: (context, _, child) {
+      final groups = <String, List<_Beacon>>{};
+      for (final beacon in widget.beacons) {
+        groups.putIfAbsent(beacon.building, () => []).add(beacon);
+      }
+      final searching = _query.trim().isNotEmpty;
+      final query = _query.trim().toLowerCase();
+      final filtered =
+          widget.beacons
+              .where((beacon) => beacon.name.toLowerCase().contains(query))
+              .toList()
+            ..sort((a, b) => a.name.compareTo(b.name));
+      final unmarked =
+          widget.unmarkedNames.values
+              .where((name) => !searching || name.toLowerCase().contains(query))
+              .toList()
+            ..sort((a, b) => a.compareTo(b));
+      final title = _showingFloor
+          ? _floorName(_floor)
+          : _building ?? 'Beacon status';
+      return Scaffold(
+        appBar: AppBar(
+          title: Text(title),
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back),
+            onPressed: () {
+              if (searching) {
+                _searchController.clear();
+                setState(() => _query = '');
+                return;
+              }
+              if (_showingFloor) {
+                setState(() => _showingFloor = false);
+                return;
+              }
+              if (_building != null) {
+                setState(() => _building = null);
+                return;
+              }
+              Navigator.of(context).pop();
+            },
+          ),
+        ),
+        body: ListView(
+          padding: const EdgeInsets.all(16),
+          children: [
+            TextField(
+              controller: _searchController,
+              decoration: const InputDecoration(
+                prefixIcon: Icon(Icons.search),
+                labelText: 'Search beacon name',
+                border: OutlineInputBorder(),
+              ),
+              onChanged: (value) => setState(() => _query = value),
+            ),
+            const SizedBox(height: 16),
+            if (searching) ...[
+              Text(
+                'Mapped beacons (${filtered.length})',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              ...filtered.map(_beaconTile),
+              const SizedBox(height: 16),
+              Text(
+                'Unmarked IW suggestions (${unmarked.length})',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              ...unmarked.map(
+                (name) => ListTile(
+                  leading: const Icon(Icons.add_location_alt_outlined),
+                  title: Text(name),
+                  subtitle: const Text('Found in scan · no mapped position'),
+                ),
+              ),
+            ] else if (_building == null) ...[
+              Text('Buildings', style: Theme.of(context).textTheme.titleLarge),
+              const SizedBox(height: 4),
+              Text(_counts(widget.beacons)),
+              const SizedBox(height: 12),
+              ...((groups.keys.toList()..sort()).map(
+                (building) => Card(
+                  child: ListTile(
+                    leading: const Icon(Icons.apartment),
+                    title: Text(building),
+                    subtitle: Text(_counts(groups[building]!)),
+                    trailing: const Icon(Icons.chevron_right),
+                    onTap: () => setState(() => _building = building),
+                  ),
+                ),
+              )),
+              const SizedBox(height: 20),
+              Text(
+                'Unmarked IW suggestions (${unmarked.length})',
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const Text(
+                'Found during scanning but not marked in any building.',
+              ),
+              ...unmarked.map(
+                (name) => ListTile(
+                  leading: const Icon(Icons.add_location_alt_outlined),
+                  title: Text(name),
+                ),
+              ),
+            ] else if (!_showingFloor) ...[
+              Text(
+                _counts(groups[_building] ?? []),
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 12),
+              ..._floorTiles(groups[_building] ?? []),
+            ] else ...[
+              Text(
+                _counts(
+                  (groups[_building] ?? []).where((b) => b.floor == _floor),
+                ),
+                style: Theme.of(context).textTheme.titleMedium,
+              ),
+              const SizedBox(height: 12),
+              ...(groups[_building] ?? [])
+                  .where((b) => b.floor == _floor)
+                  .map(_beaconTile),
+            ],
           ],
         ),
       );
+    },
+  );
+
+  List<Widget> _floorTiles(List<_Beacon> beacons) {
+    final floors = <int?, List<_Beacon>>{};
+    for (final beacon in beacons) {
+      floors.putIfAbsent(beacon.floor, () => []).add(beacon);
+    }
+    final keys = floors.keys.toList()
+      ..sort((a, b) {
+        if (a == null) return 1;
+        if (b == null) return -1;
+        return a.compareTo(b);
+      });
+    return keys
+        .map(
+          (floor) => Card(
+            child: ListTile(
+              leading: const Icon(Icons.layers_outlined),
+              title: Text(_floorName(floor)),
+              subtitle: Text(_counts(floors[floor]!)),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => setState(() {
+                _floor = floor;
+                _showingFloor = true;
+              }),
+            ),
+          ),
+        )
+        .toList();
+  }
+
+  Widget _beaconTile(_Beacon beacon) {
+    final found = widget.seenIds.contains(beacon.id);
+    final battery = widget.batteries[beacon.name.toLowerCase()];
+    final color = found
+        ? (battery != null && battery < 30
+              ? const Color(0xffea580c)
+              : const Color(0xff16a34a))
+        : const Color(0xffdc2626);
+    return Card(
+      child: ListTile(
+        leading: Icon(Icons.sensors, color: color),
+        title: Text(
+          beacon.name,
+          style: TextStyle(color: color, fontWeight: FontWeight.w600),
+        ),
+        subtitle: Text(
+          '${beacon.building} · ${_floorName(beacon.floor)}\n'
+          '${found ? 'Found' : 'Not found'} · Battery ${battery == null ? 'unavailable' : '~$battery%'}',
+        ),
+        isThreeLine: true,
+        trailing: IconButton(
+          tooltip: 'Zoom to beacon on map',
+          icon: const Icon(Icons.zoom_in_map),
+          onPressed: () => widget.onShowMap(beacon),
+        ),
+        onTap: () => widget.onShowMap(beacon),
+      ),
+    );
+  }
 }
