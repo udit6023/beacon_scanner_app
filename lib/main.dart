@@ -6,17 +6,19 @@ import 'package:flutter/material.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 import 'package:http/http.dart' as http;
 import 'package:localization_engine/localization_engine.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:unified_map_view/maplibre.dart';
 import 'package:unified_map_view/unified_map_view.dart';
 
 import 'beacon_battery.dart';
+import 'beacon_export.dart';
+import 'venue_catalog.dart';
 
-const _venueName = 'AIIMSJAMMU';
 const _beaconLabelPriority = 10000;
-const _geoJsonUrl =
-    'https://maps.iwayplus.in/secured/get-indoor-geojson-venue/'
-    'AIIMSJAMMU?encryptionVersion=v2&api_key='
-    '23a06030-e7c2-11f0-9e47-354845042064&expand=-1';
+const _mapsApiKey = '23a06030-e7c2-11f0-9e47-354845042064';
+const _devApiKey = '7cc62870-d67e-11f0-91ed-2f0eb903e7db';
+const _mapsHost = 'maps.iwayplus.in';
+const _devHost = 'dev.iwayplus.in';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -43,8 +45,153 @@ class BeaconScannerApp extends StatelessWidget {
       ),
       useMaterial3: true,
     ),
-    home: ScannerScreen(scannedBeacons: scannedBeacons),
+    home: VenueSelectionScreen(scannedBeacons: scannedBeacons),
   );
+}
+
+class VenueSelectionScreen extends StatefulWidget {
+  const VenueSelectionScreen({super.key, required this.scannedBeacons});
+
+  final Box<String> scannedBeacons;
+
+  @override
+  State<VenueSelectionScreen> createState() => _VenueSelectionScreenState();
+}
+
+class _VenueSelectionScreenState extends State<VenueSelectionScreen> {
+  final TextEditingController _venueController = TextEditingController();
+  final FocusNode _venueFocus = FocusNode();
+  VenueOption? _selectedVenue;
+  bool _useDev = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _venueController.dispose();
+    _venueFocus.dispose();
+    super.dispose();
+  }
+
+  void _openScanner() {
+    final input = _venueController.text.trim();
+    if (input.isEmpty) {
+      setState(() => _error = 'Enter a venue name.');
+      return;
+    }
+    final selected = _selectedVenue;
+    final venueName = selected != null && selected.displayName == input
+        ? selected.apiName
+        : input;
+    _venueFocus.unfocus();
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ScannerScreen(
+          scannedBeacons: widget.scannedBeacons,
+          venueName: venueName,
+          venueLabel: input,
+          baseHost: _useDev ? _devHost : _mapsHost,
+          apiKey: _useDev ? _devApiKey : _mapsApiKey,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final searching = _venueController.text.trim().isNotEmpty;
+    final venues = searching
+        ? venueSuggestions(_venueController.text, useDev: _useDev)
+        : (_useDev ? devVenueOptions : mapsVenueOptions);
+    return Scaffold(
+      appBar: AppBar(title: const Text('Select venue')),
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 520),
+            child: Padding(
+              padding: const EdgeInsets.all(20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    'Choose a server and venue',
+                    style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 16),
+                  SwitchListTile(
+                    title: Text(_useDev ? _devHost : _mapsHost),
+                    subtitle: const Text('Use dev server'),
+                    value: _useDev,
+                    onChanged: (useDev) => setState(() {
+                      _useDev = useDev;
+                      _selectedVenue = null;
+                      _error = null;
+                      _venueController.clear();
+                    }),
+                  ),
+                  const SizedBox(height: 16),
+                  TextField(
+                    controller: _venueController,
+                    focusNode: _venueFocus,
+                    textInputAction: TextInputAction.search,
+                    decoration: InputDecoration(
+                      labelText: 'Venue name',
+                      hintText: 'Search or enter another venue',
+                      prefixIcon: const Icon(Icons.search),
+                      border: const OutlineInputBorder(),
+                      errorText: _error,
+                    ),
+                    onChanged: (_) => setState(() {
+                      _selectedVenue = null;
+                      _error = null;
+                    }),
+                    onSubmitted: (_) => _openScanner(),
+                  ),
+                  const SizedBox(height: 16),
+                  Text(searching ? 'Suggestions' : 'Venues (${venues.length})'),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: venues.isEmpty
+                        ? const Center(
+                            child: Text(
+                              'No matches. You can use the name you entered.',
+                            ),
+                          )
+                        : ListView.builder(
+                            itemCount: venues.length,
+                            itemBuilder: (context, index) {
+                              final option = venues[index];
+                              return ListTile(
+                                title: Text(option.displayName),
+                                subtitle: option.apiName == option.displayName
+                                    ? null
+                                    : Text(option.apiName),
+                                onTap: () {
+                                  _venueController.text = option.displayName;
+                                  _venueFocus.unfocus();
+                                  setState(() {
+                                    _selectedVenue = option;
+                                    _error = null;
+                                  });
+                                },
+                              );
+                            },
+                          ),
+                  ),
+                  const SizedBox(height: 12),
+                  FilledButton.icon(
+                    onPressed: _openScanner,
+                    icon: const Icon(Icons.map_outlined),
+                    label: const Text('Open venue map'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _Beacon {
@@ -66,9 +213,20 @@ class _Beacon {
 }
 
 class ScannerScreen extends StatefulWidget {
-  const ScannerScreen({super.key, required this.scannedBeacons});
+  const ScannerScreen({
+    super.key,
+    required this.scannedBeacons,
+    required this.venueName,
+    required this.venueLabel,
+    required this.baseHost,
+    required this.apiKey,
+  });
 
   final Box<String> scannedBeacons;
+  final String venueName;
+  final String venueLabel;
+  final String baseHost;
+  final String apiKey;
 
   @override
   State<ScannerScreen> createState() => _ScannerScreenState();
@@ -131,11 +289,19 @@ class _ScannerScreenState extends State<ScannerScreen> {
     unawaited(_loadVenue());
   }
 
+  Uri _geoJsonUri(String venueName, String baseHost) => Uri.https(
+    baseHost,
+    '/secured/get-indoor-geojson-venue/$venueName',
+    {'encryptionVersion': 'v2', 'api_key': widget.apiKey, 'expand': '-1'},
+  );
+
   Future<void> _loadVenue() async {
     try {
-      final beaconNamesFuture = _loadBeaconNames();
+      final venueName = widget.venueName;
+      final venueUri = _geoJsonUri(venueName, widget.baseHost);
+      final beaconNamesFuture = _loadBeaconNames(venueName, venueUri);
       final response = await http
-          .get(Uri.parse(_geoJsonUrl))
+          .get(venueUri)
           .timeout(const Duration(seconds: 45));
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw Exception('GeoJSON request failed (${response.statusCode}).');
@@ -186,9 +352,12 @@ class _ScannerScreenState extends State<ScannerScreen> {
             final properties = feature.properties ?? const <String, dynamic>{};
             final name = _beaconName(map, properties, beaconNames);
             if (name.isEmpty) continue;
-            final id =
+            final legacyId =
                 '${feature.buildingId ?? ''}:${feature.id ?? name}:'
                 '${floor ?? ''}:${coordinates[0]}:${coordinates[1]}';
+            final id = venueName == 'AIIMSJAMMU'
+                ? legacyId
+                : '$venueName:$legacyId';
             beacons.add(
               _Beacon(
                 id: id,
@@ -212,6 +381,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
       if (features.isEmpty) {
         throw const FormatException('No usable GeoJSON features found.');
       }
+      if (!mounted) return;
       _seenBeaconIds.addAll(
         beacons
             .where((beacon) => widget.scannedBeacons.containsKey(beacon.id))
@@ -232,8 +402,17 @@ class _ScannerScreenState extends State<ScannerScreen> {
       final mappedNames = beacons.map((b) => b.name.toLowerCase()).toSet();
       _unmarkedIwNames.clear();
       for (final key in widget.scannedBeacons.keys) {
-        if (key is! String || !key.startsWith('unmarked:')) continue;
-        final name = key.substring('unmarked:'.length);
+        if (key is! String) continue;
+        final prefix = 'unmarked:$venueName:';
+        final legacyPrefix = 'unmarked:';
+        final name = key.startsWith(prefix)
+            ? key.substring(prefix.length)
+            : venueName == 'AIIMSJAMMU' &&
+                  key.startsWith(legacyPrefix) &&
+                  !key.substring(legacyPrefix.length).contains(':')
+            ? key.substring(legacyPrefix.length)
+            : null;
+        if (name == null) continue;
         if (!mappedNames.contains(name)) {
           _unmarkedIwNames[name] = widget.scannedBeacons.get(key) ?? name;
         }
@@ -258,9 +437,11 @@ class _ScannerScreenState extends State<ScannerScreen> {
     }
   }
 
-  Future<Map<String, String>> _loadBeaconNames() async {
+  Future<Map<String, String>> _loadBeaconNames(
+    String venueName,
+    Uri venueUri,
+  ) async {
     try {
-      final venueUri = Uri.parse(_geoJsonUrl);
       final uri = venueUri.replace(
         path: '/secured/venue/beacons',
         queryParameters: {'api_key': venueUri.queryParameters['api_key']!},
@@ -269,7 +450,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
           .post(
             uri,
             headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({'venueName': _venueName}),
+            body: jsonEncode({'venueName': venueName}),
           )
           .timeout(const Duration(seconds: 20));
       if (response.statusCode != 200) return const {};
@@ -453,6 +634,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
         );
       }
       if (markers.isNotEmpty) await _mapController.addMarkers(markers);
+      if (venue != _venue) return;
       final focus = _pendingFocusBeacon;
       if (focus != null &&
           (focus.floor == null || focus.floor == renderFloor)) {
@@ -460,21 +642,52 @@ class _ScannerScreenState extends State<ScannerScreen> {
         await _mapController.animateCamera(focus.position, zoom: 19);
         _cameraCentered = true;
       } else if (!_cameraCentered && focus == null) {
-        await _mapController.animateCamera(
-          const MapLocation(latitude: 32.5644, longitude: 75.0352),
-          zoom: 18,
-        );
-        _cameraCentered = true;
+        final center = _venueCenter(venue);
+        if (center != null) {
+          await _mapController.animateCamera(center, zoom: 18);
+          _cameraCentered = true;
+        }
       }
     } catch (error) {
-      if (mounted) setState(() => _error = 'Map rendering failed: $error');
+      if (mounted && venue == _venue) {
+        setState(() => _error = 'Map rendering failed: $error');
+      }
     } finally {
       _rendering = false;
+      if (venue != _venue) _cameraCentered = false;
       if (mounted &&
-          (_selectedFloor != renderFloor || _pendingFocusBeacon != null)) {
+          (venue != _venue ||
+              _selectedFloor != renderFloor ||
+              _pendingFocusBeacon != null)) {
         unawaited(_renderSelectedFloor());
       }
     }
+  }
+
+  MapLocation? _venueCenter(GeoJsonFeatureCollection venue) {
+    if (_beacons.isNotEmpty) return _beacons.first.position;
+    for (final feature in venue.features) {
+      final coordinates = _firstCoordinate(feature.geometry.coordinates);
+      if (coordinates != null) {
+        return MapLocation(
+          longitude: coordinates[0].toDouble(),
+          latitude: coordinates[1].toDouble(),
+        );
+      }
+    }
+    return null;
+  }
+
+  List<num>? _firstCoordinate(dynamic value) {
+    if (value is! List || value.isEmpty) return null;
+    if (value.length >= 2 && value[0] is num && value[1] is num) {
+      return [value[0] as num, value[1] as num];
+    }
+    for (final child in value) {
+      final point = _firstCoordinate(child);
+      if (point != null) return point;
+    }
+    return null;
   }
 
   String _featureKey(GeoJsonFeature feature) =>
@@ -550,7 +763,8 @@ class _ScannerScreenState extends State<ScannerScreen> {
     setState(() => _scanMessage = 'Requesting Bluetooth access…');
     try {
       final engine = LocalizationEngine(
-        _venueName,
+        widget.venueName,
+        baseURL: 'https://${widget.baseHost}',
         localizationMode: LocalizationMode.onlyBle,
       );
       _engine = engine;
@@ -620,7 +834,10 @@ class _ScannerScreenState extends State<ScannerScreen> {
 
   Future<void> _saveUnmarkedName(String normalized, String name) async {
     try {
-      await widget.scannedBeacons.put('unmarked:$normalized', name);
+      await widget.scannedBeacons.put(
+        'unmarked:${widget.venueName}:$normalized',
+        name,
+      );
     } catch (error) {
       if (mounted) {
         setState(() => _scanMessage = 'Could not save suggestion: $error');
@@ -651,7 +868,7 @@ class _ScannerScreenState extends State<ScannerScreen> {
         await widget.scannedBeacons.put(
           beacon.id,
           jsonEncode({
-            'venue': _venueName,
+            'venue': widget.venueName,
             'id': beacon.id,
             'name': beacon.name,
             'building': beacon.building,
@@ -790,8 +1007,8 @@ class _ScannerScreenState extends State<ScannerScreen> {
                   const SizedBox(height: 3),
                   Text(
                     _loading
-                        ? 'Loading AIIMS Jammu map…'
-                        : 'AIIMS Jammu · $visibleBeacons beacons',
+                        ? 'Loading ${widget.venueLabel} map…'
+                        : '${widget.venueLabel} · $visibleBeacons beacons',
                     style: TextStyle(
                       color: Colors.blueGrey.shade600,
                       fontSize: 12,
@@ -799,6 +1016,14 @@ class _ScannerScreenState extends State<ScannerScreen> {
                   ),
                 ],
               ),
+            ),
+            IconButton(
+              tooltip: 'Change venue',
+              onPressed: () async {
+                if (_scanning) await _stopScanning();
+                if (mounted) Navigator.of(context).pop();
+              },
+              icon: const Icon(Icons.swap_horiz),
             ),
             IconButton(
               tooltip: 'Beacon status',
@@ -870,6 +1095,8 @@ class _ScannerScreenState extends State<ScannerScreen> {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => _StatusPage(
+          venueName: widget.venueName,
+          savedBeacons: widget.scannedBeacons,
           beacons: _beacons,
           seenIds: _seenBeaconIds,
           batteries: _batteryByName,
@@ -1002,6 +1229,8 @@ class _ScannerScreenState extends State<ScannerScreen> {
 
 class _StatusPage extends StatefulWidget {
   const _StatusPage({
+    required this.venueName,
+    required this.savedBeacons,
     required this.beacons,
     required this.seenIds,
     required this.batteries,
@@ -1010,6 +1239,8 @@ class _StatusPage extends StatefulWidget {
     required this.onShowMap,
   });
 
+  final String venueName;
+  final Box<String> savedBeacons;
   final List<_Beacon> beacons;
   final Set<String> seenIds;
   final Map<String, int> batteries;
@@ -1027,6 +1258,7 @@ class _StatusPageState extends State<_StatusPage> {
   String? _building;
   int? _floor;
   bool _showingFloor = false;
+  bool _exporting = false;
 
   @override
   void dispose() {
@@ -1046,6 +1278,90 @@ class _StatusPageState extends State<_StatusPage> {
     final list = beacons.toList();
     final found = list.where((b) => widget.seenIds.contains(b.id)).length;
     return '$found found / ${list.length} marked';
+  }
+
+  Future<void> _downloadExcel() async {
+    if (_exporting) return;
+    setState(() => _exporting = true);
+    try {
+      final records = <BeaconExportRecord>[];
+      for (final beacon in widget.beacons) {
+        String? detectedAt;
+        final saved = widget.savedBeacons.get(beacon.id);
+        if (saved != null) {
+          try {
+            final data = jsonDecode(saved);
+            if (data is Map) detectedAt = data['detectedAt']?.toString();
+          } catch (_) {
+            // Legacy records may contain plain text.
+          }
+        }
+        records.add(
+          BeaconExportRecord(
+            venue: widget.venueName,
+            name: beacon.name,
+            building: beacon.building,
+            floor: beacon.floor,
+            status: widget.seenIds.contains(beacon.id) ? 'Found' : 'Not found',
+            batteryPercent: widget.batteries[beacon.name.toLowerCase()],
+            latitude: beacon.position.latitude,
+            longitude: beacon.position.longitude,
+            detectedAt: detectedAt,
+            id: beacon.id,
+          ),
+        );
+      }
+      for (final entry in widget.unmarkedNames.entries) {
+        records.add(
+          BeaconExportRecord(
+            venue: widget.venueName,
+            name: entry.value,
+            building: '',
+            floor: null,
+            status: 'Found (unmarked)',
+            batteryPercent: null,
+            latitude: null,
+            longitude: null,
+            detectedAt: null,
+            id: 'unmarked:${widget.venueName}:${entry.key}',
+          ),
+        );
+      }
+      records.sort((a, b) => a.name.compareTo(b.name));
+      final bytes = buildBeaconWorkbook(records);
+      final safeVenue = widget.venueName.replaceAll(
+        RegExp(r'[^A-Za-z0-9_-]'),
+        '_',
+      );
+      final filename = '${safeVenue}_beacons.xlsx';
+      if (!mounted) return;
+      final box = context.findRenderObject() as RenderBox?;
+      await SharePlus.instance.share(
+        ShareParams(
+          files: [
+            XFile.fromData(
+              bytes,
+              name: filename,
+              mimeType:
+                  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+            ),
+          ],
+          fileNameOverrides: [filename],
+          sharePositionOrigin: box == null
+              ? null
+              : box.localToGlobal(Offset.zero) & box.size,
+          downloadFallbackEnabled: true,
+        ),
+      );
+    } catch (error) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Could not export Excel file: $error')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
   }
 
   @override
@@ -1097,6 +1413,17 @@ class _StatusPageState extends State<_StatusPage> {
         body: ListView(
           padding: const EdgeInsets.all(16),
           children: [
+            OutlinedButton.icon(
+              onPressed: _exporting ? null : _downloadExcel,
+              icon: _exporting
+                  ? const SizedBox.square(
+                      dimension: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.download_outlined),
+              label: const Text('Download all records as Excel'),
+            ),
+            const SizedBox(height: 16),
             TextField(
               controller: _searchController,
               decoration: const InputDecoration(

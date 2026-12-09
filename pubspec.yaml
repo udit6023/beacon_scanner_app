@@ -33,6 +33,8 @@ dependencies:
 
   http: ^1.2.2
   hive_flutter: ^1.1.0
+  archive: ^4.0.7
+  share_plus: ^11.1.0
   unified_map_view:
     path: ../unified_map_view
   localization_engine:
